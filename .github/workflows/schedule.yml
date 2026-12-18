@@ -2,8 +2,9 @@ name: update schedule
 
 on:
   schedule:
-    - cron: "0 */2 * * *"
-  workflow_dispatch:  # ← 添加这行，允许手动触发测试
+    # 每天 UTC 22:00 = 北京时间早上 6:00 跑一次
+    - cron: "0 22 * * *"
+  workflow_dispatch: # 允许手动触发，方便测试
 
 permissions:
   contents: write
@@ -17,7 +18,6 @@ jobs:
     strategy:
       matrix:
         node-version: [20.x]
-        # See supported Node.js release schedule at https://nodejs.org/en/about/releases/
 
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +37,7 @@ jobs:
         id: pnpm-store
         shell: bash
         run: |
-            echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
       - name: Setup pnpm cache
         uses: actions/cache@v3
         with:
@@ -45,10 +45,18 @@ jobs:
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
+
       - run: pnpm install
       - run: pnpm build
       - run: pnpm m3u
       - run: pnpm matrix
+
+      # 新增：把上游抓到的源逐条真测一遍，只留 1080P / 720P / 4K
+      - name: 硬检测源（只保留 1080P 和 720P）
+        env:
+          CHECK_TIMEOUT: "8000"
+          CHECK_PARALLEL: "80"
+        run: node check-hd.mjs
 
       - name: Publish m3u (Cloudflare direct upload or empty commit)
         env:
@@ -62,23 +70,7 @@ jobs:
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit --allow-empty -m "chore: schedule refresh (trigger Cloudflare Pages build)"
+            git add public/hd.txt public/hd.m3u public/hd-stats.json 2>/dev/null || true
+            git commit -m "chore: refresh hd sources" || echo "no changes"
             git push
           fi
-
-      # - name: "Jekyll theme"
-      #   run: mv ./_config.temp.yml ./m3u/_config.yml
-
-      # - name: Deploy
-      #   uses: peaceiris/actions-gh-pages@v3
-      #   with:
-      #     github_token: ${{ secrets.GITHUB_TOKEN }}
-      #     publish_dir: ./m3u
-      #     enable_jekyll: true
-      #     cname: m3u.ibert.me
-
-      # - name: discord
-      #   uses: HerbertHe/discord-action@v1
-      #   with:
-      #     webhook: ${{ secrets.DISCORD_WEBHOOK }}
-      #     message: ${{ github.repository }} has been successfullly updated, see https://m3u.ibert.me to get more.
