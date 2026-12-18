@@ -537,10 +537,27 @@ async function main() {
     return;
   }
 
+  // 只保留从"专享央视"开始的部分，丢掉上游那几个杂项分组
+  const SKIP_GROUPS = new Set(['央视频道', '卫视频道', '其他频道']);
+  const out = hd.filter((c) => !SKIP_GROUPS.has(c.group));
+
+  // 同一分组内：央视按台号排，其次清晰度 1080P → 720P → 4K
+  const qRank = { '1080P': 0, '720P': 1, '4K': 2 };
+  const cctvNo = (n) => {
+    const m = /cctv[\s-]*(\d+)/i.exec(String(n || ''));
+    return m ? Number(m[1]) : 999;
+  };
+  out.sort((a, b) => {
+    if (a.group !== b.group) return 0;
+    const d = cctvNo(a.name) - cctvNo(b.name);
+    if (d !== 0) return d;
+    return (qRank[a.quality] ?? 9) - (qRank[b.quality] ?? 9);
+  });
+
   // 输出 TXT：分组行 + 名称 [清晰度],地址
   const lines = [];
   let lastGroup = null;
-  for (const c of hd) {
+  for (const c of out) {
     if (c.group && c.group !== lastGroup) {
       lines.push(c.group + ',#genre#');
       lastGroup = c.group;
@@ -555,7 +572,7 @@ async function main() {
 
   // 顺便输出一份 m3u，方便别处用
   const m3uLines = ['#EXTM3U'];
-  for (const c of hd) {
+  for (const c of out) {
     const attrs = c.group ? ` group-title="${c.group.replace(/"/g, '')}"` : '';
     m3uLines.push(`#EXTINF:-1${attrs},${c.name || '未命名'}`);
     m3uLines.push(c.url);
@@ -567,7 +584,7 @@ async function main() {
   const stat = {
     total: channels.length,
     alive: alive.length,
-    hd: hd.length,
+    hd: out.length,
     byQuality: hd.reduce((acc, c) => {
       acc[c.quality] = (acc[c.quality] || 0) + 1;
       return acc;
