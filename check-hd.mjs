@@ -438,6 +438,65 @@ async function checkOne(ch) {
   }
 }
 
+// 从播放列表里找出真实分片地址（最多追两层）
+async function findSegmentUrl(playlistUrl) {
+  const text = await fetchText(playlistUrl, Math.max(6000, TIMEOUT));
+  if (!text) return null;
+  if (isSegmentList(text)) return pickFirstSegment(text, playlistUrl);
+  const first = pickFirstSegment(text, playlistUrl);
+  if (!first) return null;
+  const sub = await fetchText(first, Math.max(6000, TIMEOUT));
+  if (sub && isSegmentList(sub)) return pickFirstSegment(sub, first);
+  return first;
+}
+
+// 实际测速：拉 ms 毫秒，返回平均速度(KB/s) 和后段/前段比值
+async function measureSpeed(chUrl, ms = 5000) {
+  let segUrl = chUrl;
+  try {
+    const seg = await findSegmentUrl(chUrl);
+    if (seg) segUrl = seg;
+  } catch {
+    /* 找不到分片就测原地址 */
+  }
+  const ctl = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      ctl.abort();
+    } catch {
+      /* ignore */
+    }
+  }, ms);
+  const t0 = Date.now();
+  const chunks = [];
+  try {
+    const r = await fetch(segUrl, { headers: { 'User-Agent': UA }, signal: ctl.signal });
+    if ((!r.ok && r.status !== 206) || !r.body) return { avgKb: 0, drop: 0 };
+    const reader = r.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push({ t: Date.now() - t0, n: value.length });
+    }
+  } catch {
+    /* 超时中断，按已下载的算 */
+  }
+  clearTimeout(timer);
+  const elapsed = Math.max(1, Date.now() - t0);
+  const total = chunks.reduce((a, c) => a + c.n, 0);
+  const avgKb = total / (elapsed / 1000) / 1024;
+  const half = elapsed / 2;
+  let first = 0;
+  let second = 0;
+  for (const c of chunks) {
+    if (c.t < half) first += c.n;
+    else second += c.n;
+  }
+  // 分片在 5 秒内下完的不算掉速
+  const drop = first > 0 ? (second === 0 ? 1 : second / first) : 1;
+  return { avgKb, drop, bytes: total, ms: elapsed };
+}
+
 async function pool(items, limit, fn) {
   const results = new Array(items.length);
   let idx = 0;
@@ -531,6 +590,21 @@ async function main() {
   const alive = results.filter((r) => r.ok);
   const hd = alive.filter((r) => KEEP.has(r.quality));
 
+  // 实际测速：从分片拉 5 秒，太慢或后段掉速的直接淘汰
+  const SPEED_MIN = Number(process.env.SPEED_MIN || 500); // KB/s
+  process.stderr.write(`测速 ${hd.length} 条（阈值 ${SPEED_MIN} KB/s）\n`);
+  const speeded = await pool(hd, 120, async (c) => {
+    const s = await measureSpeed(c.url, 5000);
+    return { ...c, speed: Math.round(s.avgKb), drop: Number(s.drop.toFixed(2)) };
+  });
+  const fast = speeded.filter((c) => {
+    if (c.speed < SPEED_MIN) return false;
+    // 后段掉到前半段一半以下，判为不稳定
+    if (c.drop < 0.5) return false;
+    return true;
+  });
+  process.stderr.write(`测速后保留 ${fast.length} 条（淘汰 ${hd.length - fast.length}）\n`);
+
   // 保护：一条高清都没筛出来时，不覆盖上次的结果，避免站点变空
   if (hd.length === 0 && fs.existsSync(outFile)) {
     process.stderr.write(`本次没有筛出高清源，保留旧文件 ${outFile} 不覆盖\n`);
@@ -539,7 +613,7 @@ async function main() {
 
   // 只从第一个 💓 开头的分组（专享频道）开始，前面上游那些杂项分组全丢掉
   const startIdx = hd.findIndex((c) => /^\u{1F493}/u.test(c.group || ''));
-  const out = startIdx > 0 ? hd.slice(startIdx) : hd.slice();
+  const out = startIdx > 0 ? fast.slice(startIdx) : fast.slice();
 
   // 同一分组内：央视按台号排，其次清晰度 1080P → 720P → 4K
   const qRank = { '1080P': 0, '720P': 1, '4K': 2 };
