@@ -471,6 +471,7 @@ async function measureSpeed(chUrl, ms = 5000) {
     }
   }, ms);
   const t0 = Date.now();
+  let tFirst = null;
   const chunks = [];
   try {
     const r = await fetch(segUrl, { headers: { 'User-Agent': UA }, signal: ctl.signal });
@@ -479,13 +480,15 @@ async function measureSpeed(chUrl, ms = 5000) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      chunks.push({ t: Date.now() - t0, n: value.length });
+      if (tFirst === null) tFirst = Date.now();
+      chunks.push({ t: Date.now() - tFirst, n: value.length });
     }
   } catch {
     /* 超时中断，按已下载的算 */
   }
   clearTimeout(timer);
-  const elapsed = Math.max(1, Date.now() - t0);
+  // 只算真正在出数据的这段时间，慢启动的等待不计入
+  const elapsed = tFirst ? Math.max(1, Date.now() - tFirst) : Math.max(1, Date.now() - t0);
   const total = chunks.reduce((a, c) => a + c.n, 0);
   const avgKb = total / (elapsed / 1000) / 1024;
   const half = elapsed / 2;
@@ -597,7 +600,7 @@ async function main() {
   const SPEED_MIN = Number(process.env.SPEED_MIN || 500); // KB/s
   process.stderr.write(`测速 ${hd.length} 条（阈值 ${SPEED_MIN} KB/s）\n`);
   const speeded = await pool(hd, 120, async (c) => {
-    const s = await measureSpeed(c.url, 5000);
+    const s = await measureSpeed(c.url, 12000);
     return { ...c, speed: Math.round(s.avgKb), drop: Number(s.drop.toFixed(2)) };
   });
   const fast = speeded.filter((c) => {
