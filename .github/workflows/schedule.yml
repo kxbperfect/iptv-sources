@@ -55,10 +55,14 @@ jobs:
       # 新增：把上游抓到的源逐条真测一遍，只留 1080P / 720P / 4K
       - name: 硬检测源（只保留 1080P 和 720P）
         env:
-          CHECK_TIMEOUT: "4500"
-          CHECK_PARALLEL: "200"
-          CHECK_MAX: "1500"
+          CHECK_TIMEOUT: "10000"
+          CHECK_PARALLEL: "250"
+          CHECK_MAX: "99999"
         run: node check-hd.mjs
+
+      # 把自己 kxb.ccwu.cc 的代理源（斗鱼/虎牙/抖音/B站）接到结果末尾，不参与检测
+      - name: 合并自己的代理源
+        run: node merge-proxy.mjs public/hd.txt
 
       - name: Publish m3u (Cloudflare direct upload or empty commit)
         env:
