@@ -440,6 +440,8 @@ async function checkOne(ch) {
 
 // 从播放列表里找出真实分片地址（最多追两层）
 async function findSegmentUrl(playlistUrl) {
+  // 只管 m3u8，直连 TS/FLV 不追
+  if (!/\.m3u8|mpegurl/i.test(playlistUrl)) return null;
   const text = await fetchText(playlistUrl, Math.max(6000, TIMEOUT));
   if (!text) return null;
   if (isSegmentList(text)) return pickFirstSegment(text, playlistUrl);
@@ -452,13 +454,14 @@ async function findSegmentUrl(playlistUrl) {
 
 // 实际测速：拉 ms 毫秒，返回平均速度(KB/s) 和后段/前段比值
 async function measureSpeed(chUrl, ms = 5000) {
-  let segUrl = chUrl;
+  let segUrl = null;
   try {
-    const seg = await findSegmentUrl(chUrl);
-    if (seg) segUrl = seg;
+    segUrl = await findSegmentUrl(chUrl);
   } catch {
-    /* 找不到分片就测原地址 */
+    /* ignore */
   }
+  // 解析不出分片就没法判断速度，返回 -1 表示未知
+  if (!segUrl) return { avgKb: -1, drop: 1 };
   const ctl = new AbortController();
   const timer = setTimeout(() => {
     try {
@@ -598,6 +601,7 @@ async function main() {
     return { ...c, speed: Math.round(s.avgKb), drop: Number(s.drop.toFixed(2)) };
   });
   const fast = speeded.filter((c) => {
+    if (c.speed < 0) return true; // 测不出速度，保留
     if (c.speed < SPEED_MIN) return false;
     // 后段掉到前半段一半以下，判为不稳定
     if (c.drop < 0.5) return false;
