@@ -91,6 +91,58 @@ function mapByHeight(h) {
 const HIGH_PROFILES = new Set([100, 110, 122, 144, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
 
 // 从 TS 分片里找 SPS(0x67)，解出真实宽高
+// 解析一个 SPS NAL（不含 start code），返回清晰度档位
+function parseSpsNal(sps) {
+  if (!sps || sps.length < 4) return '';
+  const profile = sps[0];
+  const r = new BitReader(sps, 3);
+  try {
+    r.readUE(); // seq_parameter_set_id
+    if (HIGH_PROFILES.has(profile)) {
+      const chroma = r.readUE();
+      if (chroma === 3) r.readBit();
+      r.readUE();
+      r.readUE();
+      r.readBit();
+      if (r.readBit() === 1) {
+        const cnt = chroma !== 3 ? 8 : 12;
+        for (let k = 0; k < cnt; k++) {
+          if (r.readBit() === 1) {
+            const size = k < 6 ? 16 : 64;
+            let last = 8,
+              next = 8;
+            for (let j = 0; j < size; j++) {
+              if (next !== 0) next = (last + r.readSE() + 256) % 256;
+              if (next !== 0) last = next;
+            }
+          }
+        }
+      }
+    }
+    r.readUE(); // log2_max_frame_num_minus4
+    const pocType = r.readUE();
+    if (pocType === 0) r.readUE();
+    else if (pocType === 1) {
+      r.readBit();
+      r.readSE();
+      r.readSE();
+      const n = r.readUE();
+      for (let k = 0; k < n; k++) r.readSE();
+    }
+    r.readUE(); // max_num_ref_frames
+    r.readBit(); // gaps_in_frame_num
+    const wMbs = r.readUE() + 1;
+    const hMap = r.readUE() + 1;
+    const frameOnly = r.readBit();
+    const width = wMbs * 16;
+    const height = hMap * 16 * (2 - frameOnly);
+    if (width > 0 && height > 0 && width < 8000 && height < 5000) return mapByHeight(height);
+  } catch {
+    /* 解析失败，当作没识别出来 */
+  }
+  return '';
+}
+
 function parseTsResolution(data) {
   for (let i = 0; i + 9 < data.length; i++) {
     let nal = -1;
@@ -100,53 +152,39 @@ function parseTsResolution(data) {
     if ((data[nal] & 0x1f) !== 7) continue;
 
     const sps = unescape(data, nal + 1, Math.min(96, data.length - nal - 1));
-    if (sps.length < 4) continue;
-    const profile = sps[0];
-    const r = new BitReader(sps, 3);
-    try {
-      r.readUE(); // seq_parameter_set_id
-      if (HIGH_PROFILES.has(profile)) {
-        const chroma = r.readUE();
-        if (chroma === 3) r.readBit();
-        r.readUE();
-        r.readUE();
-        r.readBit();
-        if (r.readBit() === 1) {
-          const cnt = chroma !== 3 ? 8 : 12;
-          for (let k = 0; k < cnt; k++) {
-            if (r.readBit() === 1) {
-              const size = k < 6 ? 16 : 64;
-              let last = 8,
-                next = 8;
-              for (let j = 0; j < size; j++) {
-                if (next !== 0) next = (last + r.readSE() + 256) % 256;
-                if (next !== 0) last = next;
-              }
-            }
+    const q = parseSpsNal(sps);
+    if (q) return q;
+  }
+  return '';
+}
+
+// FLV 里的 AVC sequence header 解析
+function parseFlvResolution(buf) {
+  if (buf.length < 13) return '';
+  if (buf[0] !== 0x46 || buf[1] !== 0x4c || buf[2] !== 0x56) return '';
+  let off = buf.readUInt32BE(5) + 4;
+  let guard = 0;
+  while (off + 11 <= buf.length && guard++ < 300) {
+    const tagType = buf[off];
+    const dataSize = buf.readUIntBE(off + 1, 3);
+    const dataStart = off + 11;
+    if (dataStart + dataSize > buf.length) break;
+    if (tagType === 9 && dataSize > 6) {
+      const codecId = buf[dataStart] & 0x0f;
+      const pktType = buf[dataStart + 1];
+      if (codecId === 7 && pktType === 0) {
+        const recStart = dataStart + 5;
+        const numSps = buf[recStart + 5] & 0x1f;
+        if (numSps > 0 && recStart + 8 <= buf.length) {
+          const spsLen = buf.readUInt16BE(recStart + 6);
+          if (spsLen > 0 && recStart + 8 + spsLen <= buf.length) {
+            const q = parseSpsNal(buf.slice(recStart + 8, recStart + 8 + spsLen));
+            if (q) return q;
           }
         }
       }
-      r.readUE(); // log2_max_frame_num_minus4
-      const pocType = r.readUE();
-      if (pocType === 0) r.readUE();
-      else if (pocType === 1) {
-        r.readBit();
-        r.readSE();
-        r.readSE();
-        const n = r.readUE();
-        for (let k = 0; k < n; k++) r.readSE();
-      }
-      r.readUE(); // max_num_ref_frames
-      r.readBit(); // gaps_in_frame_num
-      const wMbs = r.readUE() + 1;
-      const hMap = r.readUE() + 1;
-      const frameOnly = r.readBit();
-      const width = wMbs * 16;
-      const height = hMap * 16 * (2 - frameOnly);
-      if (width > 0 && height > 0 && width < 8000 && height < 5000) return mapByHeight(height);
-    } catch {
-      /* 继续找下一个 SPS */
     }
+    off = dataStart + dataSize + 4;
   }
   return '';
 }
@@ -165,6 +203,17 @@ function parseResolution(text) {
 
 function isSegmentList(text) {
   return /\.ts\b/i.test(text) || /\.m4s\b/i.test(text) || /\.aac\b/i.test(text);
+}
+
+// 真实探测不出分辨率时，从频道名/地址里找线索
+function guessQuality(s) {
+  const t = String(s || '').toLowerCase();
+  if (t.includes('2160') || t.includes('4k')) return '4K';
+  if (t.includes('1080')) return '1080P';
+  if (t.includes('720')) return '720P';
+  if (t.includes('576')) return '576P';
+  if (t.includes('480')) return '480P';
+  return '';
 }
 
 function pickFirstSegment(playlist, baseUrl) {
@@ -360,12 +409,27 @@ async function checkOne(ch) {
           }
         }
       }
-      return { ...ch, ok: true, quality: q, ms: Date.now() - t0 };
+      return { ...ch, ok: true, quality: q || guessQuality(ch.name + ' ' + ch.url), ms: Date.now() - t0 };
     }
 
     // 直接给 TS 的情况
     if (buf.length > 0 && buf[0] === 0x47) {
-      return { ...ch, ok: true, quality: '', ms: Date.now() - t0 };
+      return {
+        ...ch,
+        ok: true,
+        quality: parseTsResolution(buf) || guessQuality(ch.name + ' ' + ch.url),
+        ms: Date.now() - t0,
+      };
+    }
+
+    // 斗鱼/虎牙这类 FLV 直播流
+    if (buf.length > 3 && buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56) {
+      return {
+        ...ch,
+        ok: true,
+        quality: parseFlvResolution(buf) || guessQuality(ch.name + ' ' + ch.url),
+        ms: Date.now() - t0,
+      };
     }
 
     return { ...ch, ok: false, reason: '内容无效' };
@@ -403,10 +467,16 @@ async function loadChannels(argv) {
   const outFile = argv[3] || 'public/hd.txt';
   if (!fs.existsSync(dir)) throw new Error(`找不到输入目录: ${dir}`);
 
-  const files = fs
-    .readdirSync(dir)
-    .filter((f) => /\.(m3u|txt)$/i.test(f))
-    .map((f) => path.join(dir, f));
+  // 额外源目录（自己收集的源），存在就一起纳入检测
+  const extraDir = process.env.EXTRA_DIR || 'extra';
+  const dirs = [dir].concat(fs.existsSync(extraDir) ? [extraDir] : []);
+
+  const files = dirs.flatMap((d) =>
+    fs
+      .readdirSync(d)
+      .filter((f) => /\.(m3u|txt)$/i.test(f))
+      .map((f) => path.join(d, f))
+  );
   if (files.length === 0) throw new Error(`${dir} 里没有 .m3u / .txt 文件`);
 
   const all = [];
@@ -433,9 +503,11 @@ async function main() {
   }
   const deduped = channels.length;
 
-  // 中文频道优先保留，避免被海量外语源挤掉
+  // CCTV/卫视 排最前，其次中文频道，避免被海量外语源挤掉
   const isCn = (c) => /[\u4e00-\u9fa5]/.test((c.name || '') + (c.group || ''));
-  channels.sort((a, b) => (isCn(b) ? 1 : 0) - (isCn(a) ? 1 : 0));
+  const isKey = (c) => /cctv|卫视|cgtn|频道|cetv/i.test((c.name || '') + ' ' + (c.group || ''));
+  const rank = (c) => (isKey(c) ? 2 : isCn(c) ? 1 : 0);
+  channels.sort((a, b) => rank(b) - rank(a));
 
   const MAX_ITEMS = Number(process.env.CHECK_MAX || 2500);
   if (channels.length > MAX_ITEMS) {
