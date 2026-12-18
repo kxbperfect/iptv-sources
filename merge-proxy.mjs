@@ -6,6 +6,9 @@ import path from 'node:path';
 const SRC_API = 'https://api.github.com/repos/kxbperfect/kxb/contents/2.txt';
 const DOMAIN = /kxb\.ccwu\.cc/i;
 
+// 这两个分组整组保留（里面是点播视频，不只 kxb 域名）
+const KEEP_GROUPS = new Set(['🌃春晚现场👉全网', '韩国女团']);
+
 const inFile = process.argv[2] || 'public/hd.txt';
 const outFile = process.argv[3] || inFile;
 
@@ -34,7 +37,7 @@ async function main() {
       groups.push(cur);
       continue;
     }
-    if (/^[^,]+,[a-z]+:\/\//i.test(l) && DOMAIN.test(l)) {
+    if (/^[^,]+,[a-z]+:\/\//i.test(l) && (DOMAIN.test(l) || (cur && KEEP_GROUPS.has(cur.name)))) {
       if (!cur) {
         cur = { name: '我的代理', lines: [] };
         groups.push(cur);
