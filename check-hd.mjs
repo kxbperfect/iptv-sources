@@ -245,21 +245,55 @@ function parsePlaylistFile(file) {
 }
 
 // ---------------- 网络请求 ----------------
-async function fetchWithTimeout(url, opts = {}, timeout = TIMEOUT) {
+// 双层超时：AbortController + 独立计时器兜底，避免 DNS/连接卡死把整批拖住
+async function withHardTimeout(fn, timeout) {
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeout);
+  let hardTimer;
+  const guard = new Promise((_, rej) => {
+    hardTimer = setTimeout(() => {
+      try {
+        ctl.abort();
+      } catch {
+        /* ignore */
+      }
+      rej(new Error('HARD_TIMEOUT'));
+    }, timeout + 2000);
+  });
+  const softTimer = setTimeout(() => {
+    try {
+      ctl.abort();
+    } catch {
+      /* ignore */
+    }
+  }, timeout);
   try {
-    return await fetch(url, { ...opts, redirect: 'follow', signal: ctl.signal });
+    return await Promise.race([fn(ctl.signal), guard]);
   } finally {
-    clearTimeout(timer);
+    clearTimeout(softTimer);
+    clearTimeout(hardTimer);
   }
+}
+
+// 取响应头和最多 maxBytes 的正文
+async function fetchBuffer(url, opts = {}, timeout = TIMEOUT, maxBytes = 262144) {
+  return withHardTimeout(async (signal) => {
+    const r = await fetch(url, { ...opts, redirect: 'follow', signal });
+    let buf = Buffer.alloc(0);
+    try {
+      const ab = await r.arrayBuffer();
+      buf = Buffer.from(ab).subarray(0, maxBytes);
+    } catch {
+      /* 读体失败按空处理 */
+    }
+    return { ok: r.ok, status: r.status, ct: (r.headers.get('content-type') || '').toLowerCase(), buf };
+  }, timeout);
 }
 
 async function fetchText(url, timeout = TIMEOUT) {
   try {
-    const r = await fetchWithTimeout(url, { headers: { 'User-Agent': UA } }, timeout);
+    const r = await fetchBuffer(url, { headers: { 'User-Agent': UA } }, timeout, 4 * 1024 * 1024);
     if (!r.ok && r.status !== 206) return null;
-    return await r.text();
+    return r.buf.toString('utf8');
   } catch {
     return null;
   }
@@ -267,14 +301,14 @@ async function fetchText(url, timeout = TIMEOUT) {
 
 async function probeSegment(segUrl) {
   try {
-    const r = await fetchWithTimeout(
+    const r = await fetchBuffer(
       segUrl,
       { headers: { 'User-Agent': UA, Range: 'bytes=0-262143' } },
       Math.max(4000, TIMEOUT),
+      262144,
     );
     if (!r.ok && r.status !== 206) return '';
-    const buf = Buffer.from(await r.arrayBuffer());
-    return parseTsResolution(buf);
+    return parseTsResolution(r.buf);
   } catch {
     return '';
   }
@@ -283,21 +317,19 @@ async function probeSegment(segUrl) {
 async function checkOne(ch) {
   const t0 = Date.now();
   try {
-    const r = await fetchWithTimeout(ch.url, {
-      headers: { 'User-Agent': UA, Range: 'bytes=0-4095', Accept: '*/*' },
-    });
-    const ct = (r.headers.get('content-type') || '').toLowerCase();
-    let buf = Buffer.alloc(0);
-    try {
-      buf = Buffer.from(await r.arrayBuffer());
-    } catch {
-      /* 读体失败按空处理 */
-    }
+    const r = await fetchBuffer(
+      ch.url,
+      { headers: { 'User-Agent': UA, Range: 'bytes=0-4095', Accept: '*/*' } },
+      TIMEOUT,
+      65536,
+    );
 
     if (!r.ok && r.status !== 206) {
       return { ...ch, ok: false, reason: 'HTTP ' + r.status };
     }
 
+    const buf = r.buf;
+    const ct = r.ct;
     const head = buf.subarray(0, 4096).toString('latin1');
     const looksHls =
       head.includes('#EXTM3U') || head.includes('#EXT-X') || ct.includes('mpegurl');
@@ -393,14 +425,25 @@ async function main() {
 
   // 按 URL 去重
   const seen = new Set();
-  const channels = [];
+  let channels = [];
   for (const c of raw) {
     if (!c.url || seen.has(c.url)) continue;
     seen.add(c.url);
     channels.push(c);
   }
+  const deduped = channels.length;
 
-  process.stderr.write(`待检测 ${channels.length} 条（原始 ${raw.length} 条，去重后）\n`);
+  // 中文频道优先保留，避免被海量外语源挤掉
+  const isCn = (c) => /[\u4e00-\u9fa5]/.test((c.name || '') + (c.group || ''));
+  channels.sort((a, b) => (isCn(b) ? 1 : 0) - (isCn(a) ? 1 : 0));
+
+  const MAX_ITEMS = Number(process.env.CHECK_MAX || 2500);
+  if (channels.length > MAX_ITEMS) {
+    process.stderr.write(`超过上限，只测前 ${MAX_ITEMS} 条（中文频道优先）\n`);
+    channels = channels.slice(0, MAX_ITEMS);
+  }
+
+  process.stderr.write(`待检测 ${channels.length} 条（原始 ${raw.length} 条，去重后 ${deduped} 条）\n`);
   const t0 = Date.now();
   let done = 0;
 
