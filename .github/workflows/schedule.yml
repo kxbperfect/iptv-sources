@@ -52,12 +52,26 @@ jobs:
       - run: pnpm m3u
       - run: pnpm matrix
 
+      # 额外上游源：多找几个公开的 IPTV 项目一起测，哪个活得久留哪个
+      - name: 下载额外上游源
+        run: |
+          mkdir -p extra
+          curl -fsSL --retry 3 --connect-timeout 15 -m 90 \
+            "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u" \
+            -o extra/vbskycn.m3u || true
+          curl -fsSL --retry 3 --connect-timeout 15 -m 90 \
+            "https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u" \
+            -o extra/yang.m3u || true
+          ls -l extra || true
+
       # 新增：把上游抓到的源逐条真测一遍，只留 1080P / 720P / 4K
       - name: 硬检测源（只保留 1080P 和 720P）
         env:
           CHECK_TIMEOUT: "10000"
           CHECK_PARALLEL: "250"
           CHECK_MAX: "99999"
+          SPEED_TEST: "1"
+          SPEED_SECONDS: "4"
         run: node check-hd.mjs
 
       # 把自己 kxb.ccwu.cc 的代理源（斗鱼/虎牙/抖音/B站）接到结果末尾，不参与检测
