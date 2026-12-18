@@ -537,9 +537,9 @@ async function main() {
     return;
   }
 
-  // 只保留从"专享央视"开始的部分，丢掉上游那几个杂项分组
-  const SKIP_GROUPS = new Set(['央视频道', '卫视频道', '其他频道']);
-  const out = hd.filter((c) => !SKIP_GROUPS.has(c.group));
+  // 只从第一个 💓 开头的分组（专享频道）开始，前面上游那些杂项分组全丢掉
+  const startIdx = hd.findIndex((c) => /^\u{1F493}/u.test(c.group || ''));
+  const out = startIdx > 0 ? hd.slice(startIdx) : hd.slice();
 
   // 同一分组内：央视按台号排，其次清晰度 1080P → 720P → 4K
   const qRank = { '1080P': 0, '720P': 1, '4K': 2 };
