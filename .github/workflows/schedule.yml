@@ -104,3 +104,23 @@ jobs:
             git commit -m "chore: refresh hd sources" || echo "no changes"
             git push
           fi
+
+      - name: 保活提交（每 30 天一次，防止 60 天无提交被 GitHub 停用）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f .keepalive ]; then
+            last_ts=$(date -d "$(cat .keepalive)" +%s 2>/dev/null || echo 0)
+            days=$(( ( $(date +%s) - last_ts ) / 86400 ))
+          else
+            days=999
+          fi
+          echo "距上次保活 ${days} 天"
+          if [ "$days" -lt 30 ]; then
+            echo "未满 30 天，跳过"
+            exit 0
+          fi
+          date +%F > .keepalive
+          git add .keepalive
+          git commit -m "chore: keepalive $(date +%F)" || echo "no changes to commit"
+          git push
