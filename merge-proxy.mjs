@@ -6,10 +6,13 @@
 //    很容易被别的用户用完，返回 403，脚本直接 exit 1，后面的“发布”步骤就被跳过，
 //    站点于是停在旧内容。现在改成先走 raw.githubusercontent.com（不占 API 额度），
 //    再退到 jsDelivr，最后才用 API（有 GITHUB_TOKEN 就带上，5000 次/小时）。
-// 2) 拉不到 2.txt 时不再让整条流水线失败：打一条警告，保持 hd.txt 原样，照常发布。
+// 2) 三条远程来源全挂时，退回仓库里的 own-sources.txt（只含自己域名的代理源，
+//    由 2.txt 生成），保证末尾那批代理源不会凭空消失。
+// 3) 连兜底文件都没有时，只打警告、保持 hd.txt 原样、照常发布，不再拖垮整次更新。
 //    只有“hd.txt 不存在”“写文件失败”这种真问题才反过来报错退出。
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const DOMAIN = /kxb\.ccwu\.cc/i;
 
@@ -18,6 +21,9 @@ const KEEP_GROUPS = new Set(['🌃春晚现场👉全网', '韩国女团']);
 
 const inFile = process.argv[2] || 'public/hd.txt';
 const outFile = process.argv[3] || inFile;
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FALLBACK = path.join(HERE, 'own-sources.txt');
 
 // 依次尝试的来源（前两个是纯文本 CDN，不消耗 GitHub API 额度）
 const SOURCES = [
@@ -73,10 +79,21 @@ async function main() {
   try {
     text = await load2txt();
   } catch (e) {
-    // 拉不到 2.txt 只影响末尾追加的代理源，不该拖垮整次更新
-    log(`⚠️ 跳过代理源合并：${e.message}`);
-    log('hd.txt 保持原样，继续发布');
-    return;
+    if (fs.existsSync(FALLBACK)) {
+      text = fs.readFileSync(FALLBACK, 'utf8');
+      log(`⚠️ 远程取 2.txt 全部失败，改用仓库内置 own-sources.txt 兜底`);
+      log(`   原因：${e.message}`);
+      if (!text.trim()) text = '';
+    } else {
+      // 只影响末尾追加的代理源，不该拖垮整次更新
+      log(`⚠️ 跳过代理源合并：${e.message}`);
+      log('仓库里也没有 own-sources.txt 兜底文件，hd.txt 保持原样，继续发布');
+      return;
+    }
+    if (!text) {
+      log('⚠️ own-sources.txt 是空的，跳过代理源合并，继续发布');
+      return;
+    }
   }
 
   // 按 #genre# 分组，只留自己域名的条目，保留原始分组名
