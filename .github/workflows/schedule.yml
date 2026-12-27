@@ -126,4 +126,4 @@ jobs:
           date +%F > .keepalive
           git add .keepalive
           git commit -m "chore: keepalive $(date +%F)" || echo "no changes to commit"
-          git pushGITHUB_TOKEN
+          git push
