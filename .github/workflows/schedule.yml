@@ -86,6 +86,9 @@ jobs:
 
       # 把自己 kxb.ccwu.cc 的代理源（斗鱼/虎牙/抖音/B站）接到结果末尾，不参与检测
       - name: 合并自己的代理源
+        env:
+          # 带上仓库令牌：API 额度从匿名 60 次/小时变成 5000 次/小时
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node merge-proxy.mjs public/hd.txt
 
       - name: Publish m3u (Cloudflare direct upload or empty commit)
@@ -123,4 +126,4 @@ jobs:
           date +%F > .keepalive
           git add .keepalive
           git commit -m "chore: keepalive $(date +%F)" || echo "no changes to commit"
-          git push
+          git pushGITHUB_TOKEN
