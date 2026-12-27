@@ -1,9 +1,16 @@
-// 从 GitHub 拉最新 2.txt，把自己 kxb.ccwu.cc 的代理源按原分组接在 hd.txt 末尾
+// 从 kxb 仓库拉最新 2.txt，把自己 kxb.ccwu.cc 的代理源按原分组接在 hd.txt 末尾
 // 用法: node merge-proxy.mjs [hd文件] [输出文件]
+//
+// 【2026-12-27 修复】
+// 1) 原来只用 api.github.com 匿名拉 2.txt，Actions 跑在共享 IP 上，匿名额度 60 次/小时
+//    很容易被别的用户用完，返回 403，脚本直接 exit 1，后面的“发布”步骤就被跳过，
+//    站点于是停在旧内容。现在改成先走 raw.githubusercontent.com（不占 API 额度），
+//    再退到 jsDelivr，最后才用 API（有 GITHUB_TOKEN 就带上，5000 次/小时）。
+// 2) 拉不到 2.txt 时不再让整条流水线失败：打一条警告，保持 hd.txt 原样，照常发布。
+//    只有“hd.txt 不存在”“写文件失败”这种真问题才反过来报错退出。
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SRC_API = 'https://api.github.com/repos/kxbperfect/kxb/contents/2.txt';
 const DOMAIN = /kxb\.ccwu\.cc/i;
 
 // 这两个分组整组保留（里面是点播视频，不只 kxb 域名）
@@ -12,20 +19,67 @@ const KEEP_GROUPS = new Set(['🌃春晚现场👉全网', '韩国女团']);
 const inFile = process.argv[2] || 'public/hd.txt';
 const outFile = process.argv[3] || inFile;
 
+// 依次尝试的来源（前两个是纯文本 CDN，不消耗 GitHub API 额度）
+const SOURCES = [
+  { name: 'raw.githubusercontent.com', url: 'https://raw.githubusercontent.com/kxbperfect/kxb/main/2.txt', kind: 'text' },
+  { name: 'cdn.jsdelivr.net', url: 'https://cdn.jsdelivr.net/gh/kxbperfect/kxb@main/2.txt', kind: 'text' },
+  { name: 'api.github.com', url: 'https://api.github.com/repos/kxbperfect/kxb/contents/2.txt', kind: 'api' },
+];
+
+const log = (m) => process.stderr.write(m + '\n');
+
+async function load2txt() {
+  const errors = [];
+  for (const src of SOURCES) {
+    const headers = { 'User-Agent': 'iptv-hd-merge' };
+    if (src.kind === 'api') {
+      headers.Accept = 'application/vnd.github+json';
+      if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
+    try {
+      const res = await fetch(src.url, { headers, signal: AbortSignal.timeout(30000), redirect: 'follow' });
+      if (!res.ok) {
+        errors.push(`${src.name}: HTTP ${res.status}`);
+        continue;
+      }
+      let text = '';
+      if (src.kind === 'api') {
+        const j = await res.json();
+        if (!j || !j.content) {
+          errors.push(`${src.name}: 返回内容为空`);
+          continue;
+        }
+        text = Buffer.from(String(j.content).replace(/\s/g, ''), 'base64').toString('utf8');
+      } else {
+        text = await res.text();
+      }
+      if (!text.trim()) {
+        errors.push(`${src.name}: 内容为空`);
+        continue;
+      }
+      log(`2.txt 来源：${src.name}（${text.length} 字符）`);
+      return text;
+    } catch (e) {
+      errors.push(`${src.name}: ${e.message}`);
+    }
+  }
+  throw new Error(`所有来源都失败 → ${errors.join(' | ')}`);
+}
+
 async function main() {
   if (!fs.existsSync(inFile)) throw new Error(`找不到 ${inFile}，先跑 check-hd.mjs`);
 
-  // 1. 通过 API 拉 2.txt（raw.githubusercontent.com 在部分网络下不可用）
-  const res = await fetch(SRC_API, {
-    headers: { 'User-Agent': 'iptv-hd-merge', Accept: 'application/vnd.github+json' },
-    signal: AbortSignal.timeout(30000),
-  });
-  if (!res.ok) throw new Error(`拉取 2.txt 失败: HTTP ${res.status}`);
-  const j = await res.json();
-  if (!j.content) throw new Error('2.txt 返回内容为空');
-  const text = Buffer.from(j.content.replace(/\s/g, ''), 'base64').toString('utf8');
+  let text;
+  try {
+    text = await load2txt();
+  } catch (e) {
+    // 拉不到 2.txt 只影响末尾追加的代理源，不该拖垮整次更新
+    log(`⚠️ 跳过代理源合并：${e.message}`);
+    log('hd.txt 保持原样，继续发布');
+    return;
+  }
 
-  // 2. 按 #genre# 分组，只留自己域名的条目，保留原始分组名
+  // 按 #genre# 分组，只留自己域名的条目，保留原始分组名
   const groups = [];
   let cur = null;
   for (const raw of text.replace(/\r\n/g, '\n').split('\n')) {
@@ -48,11 +102,11 @@ async function main() {
   const kept = groups.filter((g) => g.lines.length > 0);
   const total = kept.reduce((n, g) => n + g.lines.length, 0);
   if (total === 0) {
-    process.stderr.write('2.txt 里没找到 kxb.ccwu.cc 的条目，保持原样\n');
+    log('2.txt 里没找到 kxb.ccwu.cc 的条目，保持原样');
     return;
   }
 
-  // 3. 读现有结果，按 URL 去重后按分组追加
+  // 读现有结果，按 URL 去重后按分组追加
   const base = fs.readFileSync(inFile, 'utf8').replace(/\r\n/g, '\n').split('\n').filter(Boolean);
   const seen = new Set();
   for (const l of base) {
@@ -75,9 +129,9 @@ async function main() {
   }
 
   fs.writeFileSync(outFile, out.join('\n') + '\n', 'utf8');
-  process.stderr.write(`合并完成：原有 ${base.length} 条，追加 ${added} 条（${report.join(' / ')}）\n`);
+  log(`合并完成：原有 ${base.length} 条，追加 ${added} 条（${report.join(' / ')}）`);
 
-  // 4. 同步 m3u 版本，保留 group-title
+  // 同步 m3u 版本，保留 group-title
   if (outFile.endsWith('hd.txt')) {
     const m3u = ['#EXTM3U'];
     let group = '';
@@ -97,6 +151,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  process.stderr.write(`合并失败: ${e.message}\n`);
+  log(`合并失败: ${e.message}`);
   process.exit(1);
 });
